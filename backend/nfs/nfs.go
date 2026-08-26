@@ -1,0 +1,422 @@
+// Package nfs provides an interface to NFS servers, speaking the NFSv3
+// protocol directly so that no operating system mount is required.
+//
+// This backend is read only. NFSv4 servers which have NFSv3 disabled are not
+// supported: NFSv4 dropped the separate MOUNT protocol and no longer uses the
+// portmapper, so it needs a separate implementation.
+package nfs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"strings"
+	"syscall"
+	"time"
+
+	nfsclient "github.com/willscott/go-nfs-client/nfs"
+	"github.com/willscott/go-nfs-client/nfs/rpc"
+	"github.com/willscott/go-nfs-client/nfs/xdr"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/config/configstruct"
+	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/lib/encoder"
+)
+
+// errReadOnly is returned by every method which would modify the remote.
+var errReadOnly = errors.New("nfs: remote is read only")
+
+// currentID defaults an AUTH_UNIX credential to this process.
+//
+// Windows has no numeric ids and reports -1, which must not be sent on the
+// wire as a very large unsigned value, so fall back to root there.
+func currentID(id int) int {
+	if id >= 0 {
+		return id
+	}
+	return 0
+}
+
+// Register with Fs
+func init() {
+	fs.Register(&fs.RegInfo{
+		Name:        "nfs",
+		Description: "NFS (NFSv3, read only)",
+		NewFs:       NewFs,
+		Options: []fs.Option{{
+			Name:      "host",
+			Help:      "NFS server hostname or IP address.",
+			Required:  true,
+			Sensitive: true,
+		}, {
+			Name:     "export",
+			Help:     "Path of the export on the server, e.g. \"/srv/nfs\".",
+			Default:  "/",
+			Required: true,
+		}, {
+			Name:     "uid",
+			Help:     "UID sent as the AUTH_UNIX credential.\n\nDefaults to the uid of the current process.",
+			Default:  currentID(os.Getuid()),
+			Advanced: true,
+		}, {
+			Name:     "gid",
+			Help:     "GID sent as the AUTH_UNIX credential.\n\nDefaults to the gid of the current process.",
+			Default:  currentID(os.Getgid()),
+			Advanced: true,
+		}, {
+			Name: "mount_port",
+			Help: `Port of the MOUNT service.
+
+Leave at 0 to discover it through the portmapper on port 111. Set this when
+the portmapper is unavailable or blocked by a firewall.`,
+			Default:  0,
+			Advanced: true,
+		}, {
+			Name: "nfs_port",
+			Help: `Port of the NFS service.
+
+Leave at 0 to discover it through the portmapper on port 111. Set this when
+the portmapper is unavailable or blocked by a firewall.`,
+			Default:  0,
+			Advanced: true,
+		}, {
+			Name: "privileged_port",
+			Help: `Connect from a privileged source port (below 1024).
+
+Exports carrying the default "secure" option reject connections from
+unprivileged ports, but binding a privileged port requires root. Defaults to
+true only when running as root.`,
+			Default:  currentID(os.Getuid()) == 0,
+			Advanced: true,
+		}, {
+			Name:     config.ConfigEncoding,
+			Help:     config.ConfigEncodingHelp,
+			Advanced: true,
+			Default:  encoder.Display,
+		}},
+	})
+}
+
+// Options defines the configuration for this backend
+type Options struct {
+	Host           string               `config:"host"`
+	Export         string               `config:"export"`
+	UID            int                  `config:"uid"`
+	GID            int                  `config:"gid"`
+	MountPort      int                  `config:"mount_port"`
+	NFSPort        int                  `config:"nfs_port"`
+	PrivilegedPort bool                 `config:"privileged_port"`
+	Enc            encoder.MultiEncoder `config:"encoding"`
+}
+
+// Fs represents a remote NFS export
+type Fs struct {
+	name     string
+	root     string
+	opt      Options
+	features *fs.Features
+	target   *nfsclient.Target
+	// mountClient is held open for the lifetime of the Fs so the server does
+	// not drop the mount
+	mountClient *rpc.Client
+}
+
+// Object describes a file on an NFS export
+type Object struct {
+	fs      *Fs
+	remote  string
+	size    int64
+	modTime time.Time
+}
+
+// dialAttempts bounds the retries for a source port collision, see dialTCPRetry.
+const dialAttempts = 10
+
+// isAddrInUse reports whether err is a source port collision.
+func isAddrInUse(err error) bool {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return true
+	}
+	// Windows reports this with a different errno and message
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "address already in use") ||
+		strings.Contains(msg, "only one usage of each socket address")
+}
+
+// dialTCPRetry connects to addr, retrying source port collisions.
+//
+// The client library always binds a randomly chosen source port and seeds the
+// generator from the current time, so two connections made in quick succession
+// can pick the same port. It does not retry, so that is handled here.
+func dialTCPRetry(addr string, privileged bool) (client *rpc.Client, err error) {
+	for attempt := 0; attempt < dialAttempts; attempt++ {
+		client, err = rpc.DialTCP("tcp", addr, privileged)
+		if err == nil {
+			return client, nil
+		}
+		if !isAddrInUse(err) {
+			break
+		}
+	}
+	return nil, err
+}
+
+// dial connects to version vers of prog on the server, using port when
+// non-zero and the portmapper otherwise.
+func (f *Fs) dial(prog, vers uint32, port int) (*rpc.Client, error) {
+	if port == 0 {
+		pm, err := rpc.DialPortmapper("tcp", f.opt.Host)
+		if err != nil {
+			return nil, fmt.Errorf("failed to reach portmapper on %s:111: %w", f.opt.Host, err)
+		}
+		defer pm.Close()
+		port, err = pm.Getport(rpc.Mapping{
+			Prog: prog,
+			Vers: vers,
+			Prot: rpc.IPProtoTCP,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("portmapper has no TCP port for program %d: %w", prog, err)
+		}
+	}
+	client, err := dialTCPRetry(fmt.Sprintf("%s:%d", f.opt.Host, port), f.opt.PrivilegedPort)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to %s:%d: %w", f.opt.Host, port, err)
+	}
+	return client, nil
+}
+
+// mount performs the MOUNT MNT call and returns the root file handle.
+//
+// The client library's own Mount helper binds the resulting target to the same
+// connection it made the MOUNT call on, which would force the MOUNT and NFS
+// services onto one port. Real servers run mountd and nfsd on different ports,
+// so the call is made directly here.
+func mount(client *rpc.Client, export string, auth rpc.Auth) ([]byte, error) {
+	type mountArgs struct {
+		rpc.Header
+		Dirpath string
+	}
+	res, err := client.Call(&mountArgs{
+		rpc.Header{
+			Rpcvers: 2,
+			Prog:    nfsclient.MountProg,
+			Vers:    nfsclient.MountVers,
+			Proc:    nfsclient.MountProc3MNT,
+			Cred:    auth,
+			Verf:    rpc.AuthNull,
+		},
+		export,
+	})
+	if err != nil {
+		return nil, err
+	}
+	status, err := xdr.ReadUint32(res)
+	if err != nil {
+		return nil, err
+	}
+	if status != nfsclient.MNT3Ok {
+		return nil, fmt.Errorf("server refused to mount %q: %w", export, nfsclient.NFS3Error(status))
+	}
+	fh, err := xdr.ReadOpaque(res)
+	if err != nil {
+		return nil, err
+	}
+	// The accepted auth flavours follow the handle and are not used here
+	_, _ = xdr.ReadUint32List(res)
+	return fh, nil
+}
+
+// NewFs constructs an Fs from the path, container:path
+func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
+	opt := new(Options)
+	if err := configstruct.Set(m, opt); err != nil {
+		return nil, err
+	}
+
+	f := &Fs{
+		name: name,
+		root: strings.Trim(root, "/"),
+		opt:  *opt,
+	}
+	f.features = (&fs.Features{
+		CanHaveEmptyDirectories: true,
+	}).Fill(ctx, f)
+
+	hostname, err := os.Hostname()
+	if err != nil {
+		hostname = "rclone"
+	}
+	auth := rpc.NewAuthUnix(hostname, uint32(opt.UID), uint32(opt.GID)).Auth()
+
+	f.mountClient, err = f.dial(nfsclient.MountProg, nfsclient.MountVers, opt.MountPort)
+	if err != nil {
+		return nil, err
+	}
+	fh, err := mount(f.mountClient, opt.Export, auth)
+	if err != nil {
+		f.mountClient.Close()
+		return nil, err
+	}
+
+	nfsConn, err := f.dial(nfsclient.Nfs3Prog, nfsclient.Nfs3Vers, opt.NFSPort)
+	if err != nil {
+		f.mountClient.Close()
+		return nil, err
+	}
+	f.target, err = nfsclient.NewTargetWithClient(nfsConn, auth, fh, opt.Export, 0)
+	if err != nil {
+		nfsConn.Close()
+		f.mountClient.Close()
+		return nil, err
+	}
+
+	return f, nil
+}
+
+// Name of the remote (as passed into NewFs)
+func (f *Fs) Name() string { return f.name }
+
+// Root of the remote (as passed into NewFs)
+func (f *Fs) Root() string { return f.root }
+
+// String converts this Fs to a string
+func (f *Fs) String() string {
+	return fmt.Sprintf("nfs://%s%s/%s", f.opt.Host, path.Join("/", f.opt.Export), f.root)
+}
+
+// Features returns the optional features of this Fs
+func (f *Fs) Features() *fs.Features { return f.features }
+
+// Precision of the ModTimes in this Fs
+//
+// NFSv3 carries nanoseconds, but the resolution actually stored depends on the
+// server's filesystem, so claim only whole seconds to avoid spurious retransfers.
+func (f *Fs) Precision() time.Duration { return time.Second }
+
+// Hashes returns the supported hash types of the Fs
+//
+// NFS has no checksums, so rclone falls back to comparing size and modification time.
+func (f *Fs) Hashes() hash.Set { return hash.Set(hash.None) }
+
+// fullPath maps a remote within this Fs to a path within the export
+func (f *Fs) fullPath(remote string) string {
+	full := path.Join(f.root, remote)
+	if full == "" {
+		return "."
+	}
+	return f.opt.Enc.FromStandardPath(full)
+}
+
+// List the objects and directories in dir into entries
+//
+// This issues a single READDIRPLUS, which returns each name together with its
+// attributes, so no extra lookup is needed per entry.
+func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err error) {
+	dirEntries, err := f.target.ReadDirPlus(f.fullPath(dir))
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range dirEntries {
+		// The server lists the directory itself and its parent; rclone must not see them
+		if entry.FileName == "." || entry.FileName == ".." {
+			continue
+		}
+		remote := path.Join(dir, f.opt.Enc.ToStandardName(entry.FileName))
+		if entry.IsDir() {
+			entries = append(entries, fs.NewDir(remote, entry.ModTime()))
+			continue
+		}
+		entries = append(entries, &Object{
+			fs:      f,
+			remote:  remote,
+			size:    entry.Size(),
+			modTime: entry.ModTime(),
+		})
+	}
+	return entries, nil
+}
+
+// NewObject finds the Object at remote
+func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	return nil, errors.New("nfs: NewObject is not implemented yet")
+}
+
+// Put is not supported: this backend is read only
+func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	return nil, errReadOnly
+}
+
+// Mkdir is not supported: this backend is read only
+func (f *Fs) Mkdir(ctx context.Context, dir string) error { return errReadOnly }
+
+// Rmdir is not supported: this backend is read only
+func (f *Fs) Rmdir(ctx context.Context, dir string) error { return errReadOnly }
+
+// Shutdown closes the connections to the server
+func (f *Fs) Shutdown(ctx context.Context) error {
+	if f.target != nil {
+		f.target.Close()
+	}
+	if f.mountClient != nil {
+		f.mountClient.Close()
+	}
+	return nil
+}
+
+// Fs returns read only access to the Fs that this object is part of
+func (o *Object) Fs() fs.Info { return o.fs }
+
+// Remote returns the remote path
+func (o *Object) Remote() string { return o.remote }
+
+// String returns a description of the Object
+func (o *Object) String() string {
+	if o == nil {
+		return "<nil>"
+	}
+	return o.remote
+}
+
+// Size returns the size of the file in bytes
+func (o *Object) Size() int64 { return o.size }
+
+// ModTime returns the modification time of the object
+func (o *Object) ModTime(ctx context.Context) time.Time { return o.modTime }
+
+// Storable says whether this object can be stored
+func (o *Object) Storable() bool { return true }
+
+// Hash is unsupported: NFS has no checksums
+func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
+	return "", hash.ErrUnsupported
+}
+
+// Open is not implemented yet
+func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	return nil, errors.New("nfs: reading file contents is not implemented yet")
+}
+
+// SetModTime is not supported: this backend is read only
+func (o *Object) SetModTime(ctx context.Context, t time.Time) error { return errReadOnly }
+
+// Update is not supported: this backend is read only
+func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
+	return errReadOnly
+}
+
+// Remove is not supported: this backend is read only
+func (o *Object) Remove(ctx context.Context) error { return errReadOnly }
+
+// Check the interfaces are satisfied
+var (
+	_ fs.Fs         = (*Fs)(nil)
+	_ fs.Shutdowner = (*Fs)(nil)
+	_ fs.Object     = (*Object)(nil)
+)

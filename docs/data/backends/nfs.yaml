@@ -1,0 +1,17 @@
+backend: nfs
+name: NFS
+tier: Tier 3
+maintainers: Community
+features_score: 0
+integration_tests: N/A
+data_integrity: Other
+performance: High
+adoption: New
+docs: Full
+security: Varies
+virtual: false
+remote: ''
+features:
+- CanHaveEmptyDirectories
+hashes: []
+precision: 1000000000
