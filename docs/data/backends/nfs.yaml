@@ -13,5 +13,6 @@ virtual: false
 remote: ''
 features:
 - CanHaveEmptyDirectories
+- Shutdown
 hashes: []
 precision: 1000000000

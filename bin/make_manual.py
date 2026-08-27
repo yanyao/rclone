@@ -71,6 +71,7 @@ docs = [
     "mega.md",
     "memory.md",
     "netstorage.md",
+    "nfs.md",
     "azureblob.md",
     "azurefiles.md",
     "onedrive.md",

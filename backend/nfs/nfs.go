@@ -61,13 +61,13 @@ func init() {
 			Required: true,
 		}, {
 			Name:     "uid",
-			Help:     "UID sent as the AUTH_UNIX credential.\n\nDefaults to the uid of the current process.",
-			Default:  currentID(os.Getuid()),
+			Help:     "UID sent as the AUTH_UNIX credential.\n\nLeave at -1 to send the uid of the current process.",
+			Default:  -1,
 			Advanced: true,
 		}, {
 			Name:     "gid",
-			Help:     "GID sent as the AUTH_UNIX credential.\n\nDefaults to the gid of the current process.",
-			Default:  currentID(os.Getgid()),
+			Help:     "GID sent as the AUTH_UNIX credential.\n\nLeave at -1 to send the gid of the current process.",
+			Default:  -1,
 			Advanced: true,
 		}, {
 			Name: "mount_port",
@@ -90,9 +90,9 @@ the portmapper is unavailable or blocked by a firewall.`,
 			Help: `Connect from a privileged source port (below 1024).
 
 Exports carrying the default "secure" option reject connections from
-unprivileged ports, but binding a privileged port requires root. Defaults to
-true only when running as root.`,
-			Default:  currentID(os.Getuid()) == 0,
+unprivileged ports, but binding a privileged port requires root. Leave unset to
+connect from a privileged port only when running as root.`,
+			Default:  fs.Tristate{},
 			Advanced: true,
 		}, {
 			Name: "skip_links",
@@ -120,7 +120,7 @@ type Options struct {
 	GID            int                  `config:"gid"`
 	MountPort      int                  `config:"mount_port"`
 	NFSPort        int                  `config:"nfs_port"`
-	PrivilegedPort bool                 `config:"privileged_port"`
+	PrivilegedPort fs.Tristate          `config:"privileged_port"`
 	SkipLinks      bool                 `config:"skip_links"`
 	Enc            encoder.MultiEncoder `config:"encoding"`
 }
@@ -132,6 +132,8 @@ type Fs struct {
 	opt      Options
 	features *fs.Features
 	target   *nfsclient.Target
+	// privilegedPort is opt.PrivilegedPort resolved against who rclone runs as
+	privilegedPort bool
 	// mountClient is held open for the lifetime of the Fs so the server does
 	// not drop the mount
 	mountClient *rpc.Client
@@ -257,7 +259,7 @@ func (f *Fs) dial(name string, prog, vers uint32, port int) (*rpc.Client, error)
 			return nil, fmt.Errorf("server %s has no %s version %d registered with its portmapper - %s", f.opt.Host, name, vers, nfsV3Hint)
 		}
 	}
-	client, err := dialTCPRetry(fmt.Sprintf("%s:%d", f.opt.Host, port), f.opt.PrivilegedPort)
+	client, err := dialTCPRetry(fmt.Sprintf("%s:%d", f.opt.Host, port), f.privilegedPort)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to %s:%d: %w", f.opt.Host, port, err)
 	}
@@ -331,9 +333,13 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}
 
 	f := &Fs{
-		name: name,
-		root: strings.Trim(root, "/"),
-		opt:  *opt,
+		name:           name,
+		root:           strings.Trim(root, "/"),
+		opt:            *opt,
+		privilegedPort: opt.PrivilegedPort.Value,
+	}
+	if !opt.PrivilegedPort.Valid {
+		f.privilegedPort = currentID(os.Getuid()) == 0
 	}
 	f.features = (&fs.Features{
 		CanHaveEmptyDirectories: true,
@@ -343,7 +349,16 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err != nil {
 		hostname = "rclone"
 	}
-	auth := rpc.NewAuthUnix(hostname, uint32(opt.UID), uint32(opt.GID)).Auth()
+	// The export decides what the credential may read, so the ids of the
+	// process are sent unless the config names others
+	uid, gid := opt.UID, opt.GID
+	if uid < 0 {
+		uid = currentID(os.Getuid())
+	}
+	if gid < 0 {
+		gid = currentID(os.Getgid())
+	}
+	auth := rpc.NewAuthUnix(hostname, uint32(uid), uint32(gid)).Auth()
 
 	f.mountClient, err = f.dial("MOUNT", nfsclient.MountProg, nfsclient.MountVers, opt.MountPort)
 	if err != nil {
@@ -352,7 +367,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	fh, err := mount(f.mountClient, opt.Export, auth)
 	if err != nil {
 		f.mountClient.Close()
-		return nil, translateError(err, opt.PrivilegedPort)
+		return nil, translateError(err, f.privilegedPort)
 	}
 
 	nfsConn, err := f.dial("NFS", nfsclient.Nfs3Prog, nfsclient.Nfs3Vers, opt.NFSPort)
@@ -364,7 +379,21 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err != nil {
 		nfsConn.Close()
 		f.mountClient.Close()
-		return nil, translateError(err, opt.PrivilegedPort)
+		return nil, translateError(err, f.privilegedPort)
+	}
+
+	// A root naming a file means the caller wants that one file, and rclone
+	// expects an Fs for the directory holding it. A root which is not there at
+	// all is left alone: making an Fs for it has to keep working.
+	if f.root != "" {
+		attr, err := f.lookupAttr(f.fullPath(""))
+		if err == nil && attr.Type == nfsclient.NF3Reg {
+			f.root = path.Dir(f.root)
+			if f.root == "." {
+				f.root = ""
+			}
+			return f, fs.ErrorIsFile
+		}
 	}
 
 	return f, nil
@@ -458,7 +487,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		if isNotExist(err) {
 			return nil, fs.ErrorDirNotFound
 		}
-		return nil, fmt.Errorf("failed to list %q: %w", dir, translateError(err, f.opt.PrivilegedPort))
+		return nil, fmt.Errorf("failed to list %q: %w", dir, translateError(err, f.privilegedPort))
 	}
 	for _, entry := range dirEntries {
 		// The server lists the directory itself and its parent; rclone must not see them
@@ -493,7 +522,7 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 		if isNotExist(err) {
 			return nil, fs.ErrorObjectNotFound
 		}
-		return nil, translateError(err, f.opt.PrivilegedPort)
+		return nil, translateError(err, f.privilegedPort)
 	}
 	switch attr.Type {
 	case nfsclient.NF3Dir:
@@ -593,7 +622,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 		if isNotExist(err) {
 			return nil, fs.ErrorObjectNotFound
 		}
-		return nil, translateError(err, o.fs.opt.PrivilegedPort)
+		return nil, translateError(err, o.fs.privilegedPort)
 	}
 	// The file handle holds no state on the server and shares the connection
 	// owned by the Fs, so there is nothing to release. The library's own Close

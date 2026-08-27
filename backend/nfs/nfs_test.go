@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -113,15 +114,22 @@ func populate(t *testing.T, files map[string]string) billy.Filesystem {
 // newTestFsOn serves bfs over NFS and returns an Fs rooted at root within it.
 func newTestFsOn(t *testing.T, bfs billy.Filesystem, root string) fs.Fs {
 	t.Helper()
+	f, err := tryNewTestFs(t, bfs, root)
+	require.NoError(t, err)
+	return f
+}
+
+// tryNewTestFs serves bfs over NFS and returns whatever NewFs made of root,
+// error and all, which is what the sentinel it reports has to be checked on.
+func tryNewTestFs(t *testing.T, bfs billy.Filesystem, root string) (fs.Fs, error) {
+	t.Helper()
 	host, port := startTestServer(t, bfs)
-	f, err := nfs.NewFs(context.Background(), "nfstest", root, configmap.Simple{
+	return nfs.NewFs(context.Background(), "nfstest", root, configmap.Simple{
 		"host":       host,
 		"export":     "/",
 		"mount_port": strconv.Itoa(port),
 		"nfs_port":   strconv.Itoa(port),
 	})
-	require.NoError(t, err)
-	return f
 }
 
 // names returns the sorted remotes of entries, with directories suffixed by "/".
@@ -878,4 +886,53 @@ func TestNewObjectOnSymlink(t *testing.T) {
 
 	_, err := f.NewObject(context.Background(), "link.txt")
 	assert.Equal(t, fs.ErrorObjectNotFound, err)
+}
+
+// TestOptionDefaultsAreMachineIndependent checks that no option default is
+// taken from the machine rclone happens to be running on, which would make the
+// generated documentation state a default nobody else sees.
+func TestOptionDefaultsAreMachineIndependent(t *testing.T) {
+	info, err := fs.Find("nfs")
+	require.NoError(t, err)
+	defaults := map[string]string{}
+	for _, option := range info.Options {
+		defaults[option.Name] = fmt.Sprint(option.Default)
+	}
+
+	assert.Equal(t, "-1", defaults["uid"])
+	assert.Equal(t, "-1", defaults["gid"])
+	assert.Equal(t, "unset", defaults["privileged_port"])
+}
+
+// TestNewFsOnFile checks that pointing a remote at a file reports the sentinel
+// rclone relies on to run "cat remote:file" or "copy remote:file dst" against
+// the containing directory.
+func TestNewFsOnFile(t *testing.T) {
+	f, err := tryNewTestFs(t, populate(t, map[string]string{
+		"dir/file.txt":  "hello",
+		"dir/other.txt": "world",
+	}), "dir/file.txt")
+	require.Equal(t, fs.ErrorIsFile, err)
+	require.NotNil(t, f)
+
+	assert.Equal(t, "dir", f.Root())
+	entries, err := f.List(context.Background(), "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"file.txt", "other.txt"}, names(entries))
+}
+
+// TestNewFsOnFileAtExportRoot checks the same for a file directly in the
+// export, where the containing directory is the root itself.
+func TestNewFsOnFileAtExportRoot(t *testing.T) {
+	f, err := tryNewTestFs(t, populate(t, map[string]string{"file.txt": "hello"}), "file.txt")
+	require.Equal(t, fs.ErrorIsFile, err)
+	assert.Equal(t, "", f.Root())
+}
+
+// TestNewFsOnMissingPath checks that a root which is not there yet is not
+// mistaken for a file: rclone must be able to make an Fs for it.
+func TestNewFsOnMissingPath(t *testing.T) {
+	f, err := tryNewTestFs(t, populate(t, map[string]string{"file.txt": "hello"}), "missing")
+	require.NoError(t, err)
+	assert.Equal(t, "missing", f.Root())
 }
