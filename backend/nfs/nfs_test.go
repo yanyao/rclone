@@ -9,7 +9,9 @@
 package nfs_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"os"
@@ -24,6 +26,7 @@ import (
 
 	billy "github.com/go-git/go-billy/v5"
 	nfsserver "github.com/willscott/go-nfs"
+	nfsclient "github.com/willscott/go-nfs-client/nfs"
 	nfshelper "github.com/willscott/go-nfs/helpers"
 	"github.com/willscott/go-nfs/helpers/memfs"
 
@@ -530,4 +533,233 @@ func TestCopyToLocal(t *testing.T) {
 		// Compared without assert.Equal so a mismatch does not print megabytes
 		assert.True(t, content == string(got), name)
 	}
+}
+
+// RPC over TCP frames each message with a length carrying a last fragment flag.
+const (
+	rpcFragmentLength = 0x7fffffff
+	rpcLastFragment   = 0x80000000
+)
+
+// rpcReply is the reply a fakeRPCServer sends: an RPC accept status, followed
+// by payload as the body of the reply.
+type rpcReply struct {
+	acceptStatus uint32
+	payload      []byte
+}
+
+// mountStatusReply is the reply of a MOUNT MNT call which failed with status.
+func mountStatusReply(status uint32) rpcReply {
+	payload := make([]byte, 4)
+	binary.BigEndian.PutUint32(payload, status)
+	return rpcReply{payload: payload}
+}
+
+// mountOKReply is a successful MOUNT MNT reply, carrying a file handle and the
+// single AUTH_UNIX flavour.
+func mountOKReply() rpcReply {
+	payload := new(bytes.Buffer)
+	for _, word := range []uint32{
+		0, // MNT3_OK
+		8, // file handle length
+	} {
+		_ = binary.Write(payload, binary.BigEndian, word)
+	}
+	payload.Write(make([]byte, 8))
+	for _, word := range []uint32{
+		1, // one accepted auth flavour follows
+		1, // AUTH_UNIX
+	} {
+		_ = binary.Write(payload, binary.BigEndian, word)
+	}
+	return rpcReply{payload: payload.Bytes()}
+}
+
+// nfsStatusReply is the reply of an NFS call which failed with status.
+func nfsStatusReply(status uint32) rpcReply {
+	payload := make([]byte, 4)
+	binary.BigEndian.PutUint32(payload, status)
+	return rpcReply{payload: payload}
+}
+
+// startFakeRPCServer answers every RPC call with reply.
+//
+// It is enough of a server to exercise the failures which cannot be provoked
+// from the real in-process server, such as an export the server will not hand
+// out or a server which does not speak version 3 of the protocol.
+func startFakeRPCServer(t *testing.T, replies map[uint32]rpcReply) (host string, port int) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go serveFakeRPC(conn, replies)
+		}
+	}()
+	return "127.0.0.1", listener.Addr().(*net.TCPAddr).Port
+}
+
+// serveFakeRPC answers each record framed call on conn with the reply chosen
+// by the RPC program the call was made to.
+func serveFakeRPC(conn net.Conn, replies map[uint32]rpcReply) {
+	defer func() { _ = conn.Close() }()
+	for {
+		var header uint32
+		if err := binary.Read(conn, binary.BigEndian, &header); err != nil {
+			return
+		}
+		call := make([]byte, header&rpcFragmentLength)
+		if _, err := io.ReadFull(conn, call); err != nil {
+			return
+		}
+		// The program number is the fourth word of the call, after the xid,
+		// the message type and the RPC version
+		reply := replies[binary.BigEndian.Uint32(call[12:16])]
+		body := new(bytes.Buffer)
+		// xid, echoed back so the client matches the reply to its call
+		body.Write(call[:4])
+		for _, word := range []uint32{
+			1, // message type: reply
+			0, // reply status: accepted
+			0, // verifier flavour: none
+			0, // verifier length
+			reply.acceptStatus,
+		} {
+			_ = binary.Write(body, binary.BigEndian, word)
+		}
+		body.Write(reply.payload)
+		if err := binary.Write(conn, binary.BigEndian, uint32(body.Len())|rpcLastFragment); err != nil {
+			return
+		}
+		if _, err := conn.Write(body.Bytes()); err != nil {
+			return
+		}
+	}
+}
+
+// newFsOnFakeServer connects to a fakeRPCServer and returns the error.
+func newFsOnFakeServer(t *testing.T, replies map[uint32]rpcReply, opts configmap.Simple) error {
+	t.Helper()
+	host, port := startFakeRPCServer(t, replies)
+	config := configmap.Simple{
+		"host":       host,
+		"export":     "/export",
+		"mount_port": strconv.Itoa(port),
+		"nfs_port":   strconv.Itoa(port),
+	}
+	for k, v := range opts {
+		config[k] = v
+	}
+	_, err := nfs.NewFs(context.Background(), "nfstest", "", config)
+	require.Error(t, err)
+	return err
+}
+
+// everyProgram answers every RPC program with the same reply.
+func everyProgram(reply rpcReply) map[uint32]rpcReply {
+	return map[uint32]rpcReply{nfsclient.MountProg: reply, nfsclient.Nfs3Prog: reply}
+}
+
+// TestNFSRefusedForUnprivilegedPort checks that a server which mounts the
+// export but then refuses the NFS calls themselves, as an export with the
+// default "secure" option does, still names both ways out.
+func TestNFSRefusedForUnprivilegedPort(t *testing.T) {
+	err := newFsOnFakeServer(t, map[uint32]rpcReply{
+		nfsclient.MountProg: mountOKReply(),
+		nfsclient.Nfs3Prog:  nfsStatusReply(13 /* NFS3ERR_ACCES */),
+	}, nil)
+	assert.Contains(t, err.Error(), "insecure")
+	assert.Contains(t, err.Error(), "root")
+}
+
+// TestMountRefusedForUnprivilegedPort checks the error names both ways out of
+// an export carrying the default "secure" option.
+func TestMountRefusedForUnprivilegedPort(t *testing.T) {
+	err := newFsOnFakeServer(t, everyProgram(mountStatusReply(13 /* MNT3ERR_ACCES */)), nil)
+	assert.Contains(t, err.Error(), "insecure")
+	assert.Contains(t, err.Error(), "root")
+}
+
+func TestMountExportNotFound(t *testing.T) {
+	err := newFsOnFakeServer(t, everyProgram(mountStatusReply(2 /* MNT3ERR_NOENT */)), nil)
+	assert.Contains(t, err.Error(), "export")
+	assert.Contains(t, err.Error(), "/export")
+}
+
+// TestServerWithoutVersion3 checks the error says which protocol version this
+// backend needs, which is what an NFSv4 only server reports.
+func TestServerWithoutVersion3(t *testing.T) {
+	err := newFsOnFakeServer(t, everyProgram(rpcReply{acceptStatus: 2 /* PROG_MISMATCH */}), nil)
+	assert.Contains(t, err.Error(), "NFSv3")
+}
+
+func TestServerWithoutMountProgram(t *testing.T) {
+	err := newFsOnFakeServer(t, everyProgram(rpcReply{acceptStatus: 1 /* PROG_UNAVAIL */}), nil)
+	assert.Contains(t, err.Error(), "NFSv3")
+}
+
+// TestConnectionRefusedNamesAddress checks the error says where rclone tried
+// to connect, so a wrong port or host is obvious.
+func TestConnectionRefusedNamesAddress(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := listener.Addr().(*net.TCPAddr).Port
+	require.NoError(t, listener.Close())
+
+	_, err = nfs.NewFs(context.Background(), "nfstest", "", configmap.Simple{
+		"host":       "127.0.0.1",
+		"export":     "/",
+		"mount_port": strconv.Itoa(port),
+		"nfs_port":   strconv.Itoa(port),
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "127.0.0.1:"+strconv.Itoa(port))
+}
+
+// permissionFS refuses to read the directories named in denied.
+type permissionFS struct {
+	billy.Filesystem
+	denied map[string]bool
+}
+
+func (p *permissionFS) ReadDir(name string) ([]os.FileInfo, error) {
+	if p.denied[name] {
+		return nil, os.ErrPermission
+	}
+	return p.Filesystem.ReadDir(name)
+}
+
+// TestListPermissionDenied checks that a directory rclone may not read reports
+// the refusal, rather than looking like an empty directory.
+func TestListPermissionDenied(t *testing.T) {
+	bfs := memfs.New()
+	require.NoError(t, bfs.MkdirAll("secret", 0o755))
+	file, err := bfs.Create("secret/file.txt")
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	f := newTestFsOn(t, &permissionFS{Filesystem: bfs, denied: map[string]bool{"secret": true}}, "")
+
+	entries, err := f.List(context.Background(), "secret")
+	require.Error(t, err)
+	assert.Empty(t, entries)
+	assert.NotEqual(t, fs.ErrorDirNotFound, err)
+	assert.Contains(t, err.Error(), "refused access")
+}
+
+// TestMountRefusedFromPrivilegedPort checks that a refusal is not blamed on
+// the source port when that port was already privileged.
+func TestMountRefusedFromPrivilegedPort(t *testing.T) {
+	err := newFsOnFakeServer(t, everyProgram(mountStatusReply(13 /* MNT3ERR_ACCES */)),
+		configmap.Simple{"privileged_port": "true"})
+	if strings.Contains(err.Error(), "failed to connect") {
+		t.Skip("this user may not bind a privileged source port")
+	}
+	assert.NotContains(t, err.Error(), "insecure")
+	assert.Contains(t, err.Error(), "allows this client")
 }

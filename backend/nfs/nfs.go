@@ -179,13 +179,58 @@ func isNotExist(err error) bool {
 	return errors.As(err, &nfsErr) && nfsErr.ErrorNum == nfsclient.NFS3ErrNotDir
 }
 
-// dial connects to version vers of prog on the server, using port when
-// non-zero and the portmapper otherwise.
-func (f *Fs) dial(prog, vers uint32, port int) (*rpc.Client, error) {
+// Hints naming the setting to change, added to the errors which they explain.
+const (
+	nfsV3Hint        = "this backend speaks NFSv3 only, and an NFSv4 server with NFSv3 disabled cannot be used"
+	explicitPortHint = "set mount_port and nfs_port to connect without the portmapper"
+	insecureHint     = `either this client is not allowed by the export, or the export carries the default "secure" option and refuses the unprivileged source port - allow the client, add "insecure" to the export, or run rclone as root with privileged_port set`
+)
+
+// isWrongProgram reports whether the server does not offer the program and
+// version which was called.
+//
+// The client library reports these as plain formatted errors, so the RPC
+// status has to be recognised from the message.
+func isWrongProgram(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "PROG_MISMATCH") || strings.Contains(msg, "PROG_UNAVAIL")
+}
+
+// isPermission reports whether err says the server refused access.
+func isPermission(err error) bool {
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	var nfsErr *nfsclient.Error
+	return errors.As(err, &nfsErr) &&
+		(nfsErr.ErrorNum == nfsclient.NFS3ErrAcces || nfsErr.ErrorNum == nfsclient.NFS3ErrPerm)
+}
+
+// translateError maps a client library error onto one which names what to
+// change, leaving anything unrecognised alone.
+//
+// privileged says whether the source port was privileged, which decides how a
+// refusal should be read: an export carrying the default "secure" option
+// refuses an unprivileged port whoever the client is.
+func translateError(err error, privileged bool) error {
+	switch {
+	case isPermission(err) && !privileged:
+		return fmt.Errorf("server refused access - %s: %w", insecureHint, err)
+	case isPermission(err):
+		return fmt.Errorf("server refused access - check the export allows this client: %w", err)
+	case isWrongProgram(err):
+		return fmt.Errorf("%s: %w", nfsV3Hint, err)
+	}
+	return err
+}
+
+// dial connects to version vers of the program named name on the server, using
+// port when non-zero and the portmapper otherwise.
+func (f *Fs) dial(name string, prog, vers uint32, port int) (*rpc.Client, error) {
 	if port == 0 {
 		pm, err := rpc.DialPortmapper("tcp", f.opt.Host)
 		if err != nil {
-			return nil, fmt.Errorf("failed to reach portmapper on %s:111: %w", f.opt.Host, err)
+			return nil, fmt.Errorf("failed to reach the portmapper on %s:%d - %s: %w", f.opt.Host, rpc.PmapPort, explicitPortHint, err)
 		}
 		defer pm.Close()
 		port, err = pm.Getport(rpc.Mapping{
@@ -194,7 +239,12 @@ func (f *Fs) dial(prog, vers uint32, port int) (*rpc.Client, error) {
 			Prot: rpc.IPProtoTCP,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("portmapper has no TCP port for program %d: %w", prog, err)
+			return nil, fmt.Errorf("failed to ask the portmapper on %s:%d for the %s port - %s: %w", f.opt.Host, rpc.PmapPort, name, explicitPortHint, err)
+		}
+		// The portmapper answers with port 0 when nothing is registered under
+		// that program and version, which is what an NFSv4 only server does
+		if port == 0 {
+			return nil, fmt.Errorf("server %s has no %s version %d registered with its portmapper - %s", f.opt.Host, name, vers, nfsV3Hint)
 		}
 	}
 	client, err := dialTCPRetry(fmt.Sprintf("%s:%d", f.opt.Host, port), f.opt.PrivilegedPort)
@@ -202,6 +252,24 @@ func (f *Fs) dial(prog, vers uint32, port int) (*rpc.Client, error) {
 		return nil, fmt.Errorf("failed to connect to %s:%d: %w", f.opt.Host, port, err)
 	}
 	return client, nil
+}
+
+// mountStatusError describes a refused MOUNT in terms of the setting to change.
+//
+// A refusal for lack of permission is left to translateError, which says the
+// same thing wherever the server refuses access.
+//
+// The MNT3ERR_* statuses share their numbers with the NFS3ERR_* ones, which is
+// why the NFS3 constants are used to name them here.
+func mountStatusError(status uint32, export string) error {
+	err := nfsclient.NFS3Error(status)
+	switch status {
+	case nfsclient.NFS3ErrNoEnt:
+		return fmt.Errorf("server has no export %q - check the export setting: %w", export, err)
+	case nfsclient.NFS3ErrNotDir:
+		return fmt.Errorf("export %q is not a directory on the server - check the export setting: %w", export, err)
+	}
+	return fmt.Errorf("server refused to mount %q: %w", export, err)
 }
 
 // mount performs the MOUNT MNT call and returns the root file handle.
@@ -234,7 +302,7 @@ func mount(client *rpc.Client, export string, auth rpc.Auth) ([]byte, error) {
 		return nil, err
 	}
 	if status != nfsclient.MNT3Ok {
-		return nil, fmt.Errorf("server refused to mount %q: %w", export, nfsclient.NFS3Error(status))
+		return nil, mountStatusError(status, export)
 	}
 	fh, err := xdr.ReadOpaque(res)
 	if err != nil {
@@ -267,17 +335,17 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}
 	auth := rpc.NewAuthUnix(hostname, uint32(opt.UID), uint32(opt.GID)).Auth()
 
-	f.mountClient, err = f.dial(nfsclient.MountProg, nfsclient.MountVers, opt.MountPort)
+	f.mountClient, err = f.dial("MOUNT", nfsclient.MountProg, nfsclient.MountVers, opt.MountPort)
 	if err != nil {
 		return nil, err
 	}
 	fh, err := mount(f.mountClient, opt.Export, auth)
 	if err != nil {
 		f.mountClient.Close()
-		return nil, err
+		return nil, translateError(err, opt.PrivilegedPort)
 	}
 
-	nfsConn, err := f.dial(nfsclient.Nfs3Prog, nfsclient.Nfs3Vers, opt.NFSPort)
+	nfsConn, err := f.dial("NFS", nfsclient.Nfs3Prog, nfsclient.Nfs3Vers, opt.NFSPort)
 	if err != nil {
 		f.mountClient.Close()
 		return nil, err
@@ -286,7 +354,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err != nil {
 		nfsConn.Close()
 		f.mountClient.Close()
-		return nil, err
+		return nil, translateError(err, opt.PrivilegedPort)
 	}
 
 	return f, nil
@@ -336,7 +404,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		if isNotExist(err) {
 			return nil, fs.ErrorDirNotFound
 		}
-		return nil, err
+		return nil, fmt.Errorf("failed to list %q: %w", dir, translateError(err, f.opt.PrivilegedPort))
 	}
 	for _, entry := range dirEntries {
 		// The server lists the directory itself and its parent; rclone must not see them
@@ -363,7 +431,7 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 		if isNotExist(err) {
 			return nil, fs.ErrorObjectNotFound
 		}
-		return nil, err
+		return nil, translateError(err, f.opt.PrivilegedPort)
 	}
 	if info.IsDir() {
 		return nil, fs.ErrorIsDir
@@ -457,7 +525,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 		if isNotExist(err) {
 			return nil, fs.ErrorObjectNotFound
 		}
-		return nil, err
+		return nil, translateError(err, o.fs.opt.PrivilegedPort)
 	}
 	// The file handle holds no state on the server and shares the connection
 	// owned by the Fs, so there is nothing to release. The library's own Close
