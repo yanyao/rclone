@@ -92,6 +92,12 @@ func newTestFs(t *testing.T, root string, files map[string]string) fs.Fs {
 		require.NoError(t, file.Close())
 	}
 
+	return newTestFsOn(t, bfs, root)
+}
+
+// newTestFsOn serves bfs over NFS and returns an Fs rooted at root within it.
+func newTestFsOn(t *testing.T, bfs billy.Filesystem, root string) fs.Fs {
+	t.Helper()
 	host, port := startTestServer(t, bfs)
 	f, err := nfs.NewFs(context.Background(), "nfstest", root, configmap.Simple{
 		"host":       host,
@@ -280,15 +286,7 @@ func TestListIssuesOneReadDirPerDirectory(t *testing.T) {
 		require.NoError(t, file.Close())
 	}
 	counting := &countingFS{Filesystem: bfs}
-
-	host, port := startTestServer(t, counting)
-	f, err := nfs.NewFs(context.Background(), "nfstest", "", configmap.Simple{
-		"host":       host,
-		"export":     "/",
-		"mount_port": strconv.Itoa(port),
-		"nfs_port":   strconv.Itoa(port),
-	})
-	require.NoError(t, err)
+	f := newTestFsOn(t, counting, "")
 
 	before := counting.count()
 	entries, err := f.List(context.Background(), "")
@@ -297,4 +295,100 @@ func TestListIssuesOneReadDirPerDirectory(t *testing.T) {
 
 	assert.Equal(t, 1, counting.count()-before,
 		"listing a directory of 5 files should read it once")
+}
+
+func TestNewObject(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"dir/file.txt": "hello"})
+
+	obj, err := f.NewObject(context.Background(), "dir/file.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "dir/file.txt", obj.Remote())
+	assert.Equal(t, int64(5), obj.Size())
+	assert.False(t, obj.ModTime(context.Background()).IsZero())
+}
+
+// TestNewObjectMatchesList checks that a single path query reports the same
+// metadata as the same file seen through a listing.
+func TestNewObjectMatchesList(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"file.txt": "some data"})
+
+	entries, err := f.List(context.Background(), "")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	listed, ok := entries[0].(fs.Object)
+	require.True(t, ok)
+
+	obj, err := f.NewObject(context.Background(), "file.txt")
+	require.NoError(t, err)
+	assert.Equal(t, listed.Remote(), obj.Remote())
+	assert.Equal(t, listed.Size(), obj.Size())
+	assert.True(t, listed.ModTime(context.Background()).Equal(obj.ModTime(context.Background())))
+}
+
+func TestNewObjectOnDirectory(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"dir/file.txt": "hello"})
+
+	_, err := f.NewObject(context.Background(), "dir")
+	assert.Equal(t, fs.ErrorIsDir, err)
+}
+
+func TestNewObjectNotFound(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"dir/file.txt": "hello"})
+
+	_, err := f.NewObject(context.Background(), "dir/missing.txt")
+	assert.Equal(t, fs.ErrorObjectNotFound, err)
+}
+
+func TestNewObjectParentNotFound(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"dir/file.txt": "hello"})
+
+	_, err := f.NewObject(context.Background(), "missing/missing.txt")
+	assert.Equal(t, fs.ErrorObjectNotFound, err)
+}
+
+// TestNewObjectParentIsAFile checks a path whose parent component is a file,
+// which the server rejects with NFS3ERR_NOTDIR rather than NFS3ERR_NOENT.
+func TestNewObjectParentIsAFile(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"file.txt": "hello"})
+
+	_, err := f.NewObject(context.Background(), "file.txt/child.txt")
+	assert.Equal(t, fs.ErrorObjectNotFound, err)
+}
+
+// TestNewObjectDoesNotListDirectory checks that a single path query costs one
+// lookup chain and does not enumerate the containing directory, which matters
+// in directories with thousands of entries.
+func TestNewObjectDoesNotListDirectory(t *testing.T) {
+	bfs := memfs.New()
+	require.NoError(t, bfs.MkdirAll("dir", 0o755))
+	file, err := bfs.Create("dir/file.txt")
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	counting := &countingFS{Filesystem: bfs}
+	f := newTestFsOn(t, counting, "")
+
+	before := counting.count()
+	_, err = f.NewObject(context.Background(), "dir/file.txt")
+	require.NoError(t, err)
+	assert.Equal(t, 0, counting.count()-before,
+		"a single path query should not list its directory")
+}
+
+// TestListMissingDirectory checks that a missing directory reports rclone's
+// standard sentinel, which callers such as "lsjson --stat" rely on to tell a
+// missing path from a protocol failure.
+func TestListMissingDirectory(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"dir/file.txt": "hello"})
+
+	_, err := f.List(context.Background(), "missing")
+	assert.Equal(t, fs.ErrorDirNotFound, err)
+}
+
+// TestListPathIsAFile checks the same for a path whose parent is a file, which
+// the server reports as NFS3ERR_NOTDIR rather than NFS3ERR_NOENT.
+func TestListPathIsAFile(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"file.txt": "hello"})
+
+	_, err := f.List(context.Background(), "file.txt/sub")
+	assert.Equal(t, fs.ErrorDirNotFound, err)
 }

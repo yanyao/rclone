@@ -167,6 +167,18 @@ func dialTCPRetry(addr string, privileged bool) (client *rpc.Client, err error) 
 	return nil, err
 }
 
+// isNotExist reports whether err says the path is not there.
+//
+// A component of the path being a file rather than a directory means the path
+// cannot exist either, and the server reports that as NFS3ERR_NOTDIR.
+func isNotExist(err error) bool {
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	var nfsErr *nfsclient.Error
+	return errors.As(err, &nfsErr) && nfsErr.ErrorNum == nfsclient.NFS3ErrNotDir
+}
+
 // dial connects to version vers of prog on the server, using port when
 // non-zero and the portmapper otherwise.
 func (f *Fs) dial(prog, vers uint32, port int) (*rpc.Client, error) {
@@ -321,6 +333,9 @@ func (f *Fs) fullPath(remote string) string {
 func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err error) {
 	dirEntries, err := f.target.ReadDirPlus(f.fullPath(dir))
 	if err != nil {
+		if isNotExist(err) {
+			return nil, fs.ErrorDirNotFound
+		}
 		return nil, err
 	}
 	for _, entry := range dirEntries {
@@ -333,19 +348,37 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			entries = append(entries, fs.NewDir(remote, entry.ModTime()))
 			continue
 		}
-		entries = append(entries, &Object{
-			fs:      f,
-			remote:  remote,
-			size:    entry.Size(),
-			modTime: entry.ModTime(),
-		})
+		entries = append(entries, f.newObject(remote, entry))
 	}
 	return entries, nil
 }
 
 // NewObject finds the Object at remote
+//
+// It returns fs.ErrorObjectNotFound if the path, or any directory on the way
+// to it, does not exist, and fs.ErrorIsDir if the path is a directory.
 func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
-	return nil, errors.New("nfs: NewObject is not implemented yet")
+	info, _, err := f.target.Lookup(f.fullPath(remote))
+	if err != nil {
+		if isNotExist(err) {
+			return nil, fs.ErrorObjectNotFound
+		}
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fs.ErrorIsDir
+	}
+	return f.newObject(remote, info), nil
+}
+
+// newObject makes an Object from the attributes the server returned for it
+func (f *Fs) newObject(remote string, info os.FileInfo) *Object {
+	return &Object{
+		fs:      f,
+		remote:  remote,
+		size:    info.Size(),
+		modTime: info.ModTime(),
+	}
 }
 
 // Put is not supported: this backend is read only
