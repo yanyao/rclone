@@ -33,9 +33,11 @@ import (
 	"github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/backend/nfs"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/hash"
 	rclonesync "github.com/rclone/rclone/fs/sync"
+	"github.com/rclone/rclone/fs/walk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -83,6 +85,13 @@ func startTestServer(t *testing.T, bfs billy.Filesystem) (host string, port int)
 // created automatically; a path ending in "/" creates an empty directory.
 func newTestFs(t *testing.T, root string, files map[string]string) fs.Fs {
 	t.Helper()
+	return newTestFsOn(t, populate(t, files), root)
+}
+
+// populate returns an in memory filesystem holding files, in the form
+// newTestFs documents.
+func populate(t *testing.T, files map[string]string) billy.Filesystem {
+	t.Helper()
 	bfs := memfs.New()
 	for name, content := range files {
 		if strings.HasSuffix(name, "/") {
@@ -98,8 +107,7 @@ func newTestFs(t *testing.T, root string, files map[string]string) fs.Fs {
 		require.NoError(t, err)
 		require.NoError(t, file.Close())
 	}
-
-	return newTestFsOn(t, bfs, root)
+	return bfs
 }
 
 // newTestFsOn serves bfs over NFS and returns an Fs rooted at root within it.
@@ -762,4 +770,112 @@ func TestMountRefusedFromPrivilegedPort(t *testing.T) {
 	}
 	assert.NotContains(t, err.Error(), "insecure")
 	assert.Contains(t, err.Error(), "allows this client")
+}
+
+// TestPrecisionIsWholeSeconds checks the declared modification time precision.
+//
+// The precision actually stored is a property of the server's filesystem and
+// cannot be discovered over the protocol, so the backend has to claim the
+// coarsest precision a server may have.
+func TestPrecisionIsWholeSeconds(t *testing.T) {
+	f := newTestFs(t, "", nil)
+	assert.Equal(t, time.Second, f.Precision())
+}
+
+// TestRepeatedSyncDoesNotRetransfer checks that syncing unchanged data twice
+// transfers nothing the second time, which is what an overstated modification
+// time precision would break.
+func TestRepeatedSyncDoesNotRetransfer(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{
+		"dir/one.txt": "hello world",
+		"two.txt":     "more data",
+	})
+	ctx := context.Background()
+	dst, err := local.NewFs(ctx, "local", t.TempDir(), configmap.Simple{})
+	require.NoError(t, err)
+
+	first := accounting.WithStatsGroup(ctx, "first-sync")
+	require.NoError(t, rclonesync.CopyDir(first, dst, f, false))
+	require.Equal(t, int64(2), accounting.Stats(first).GetTransfers(),
+		"first sync should transfer both files")
+
+	ctx = accounting.WithStatsGroup(ctx, "second-sync")
+	require.NoError(t, rclonesync.CopyDir(ctx, dst, f, false))
+	assert.Equal(t, int64(0), accounting.Stats(ctx).GetTransfers(),
+		"second sync should transfer nothing")
+}
+
+// newTestFsWithLinks serves files plus the symlinks in links, which maps the
+// name of each link to the target it points at.
+func newTestFsWithLinks(t *testing.T, files, links map[string]string) fs.Fs {
+	t.Helper()
+	bfs := populate(t, files)
+	for name, target := range links {
+		require.NoError(t, bfs.Symlink(target, name))
+	}
+	return newTestFsOn(t, bfs, "")
+}
+
+// TestListSkipsSymlinkToFile checks that a link to a file is left out of the
+// listing rather than offered as a file whose contents are the link target.
+func TestListSkipsSymlinkToFile(t *testing.T) {
+	f := newTestFsWithLinks(t,
+		map[string]string{"target.txt": "hello"},
+		map[string]string{"link.txt": "target.txt"})
+
+	entries, err := f.List(context.Background(), "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"target.txt"}, names(entries))
+}
+
+// TestListSkipsSymlinkToDirectory checks that a link to a directory is left
+// out, so a tree walk cannot descend into the same directory twice.
+func TestListSkipsSymlinkToDirectory(t *testing.T) {
+	f := newTestFsWithLinks(t,
+		map[string]string{"dir/inner.txt": "data"},
+		map[string]string{"dirlink": "dir"})
+
+	entries, err := f.List(context.Background(), "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"dir/"}, names(entries))
+}
+
+// TestListSkipsDanglingSymlink checks that a link to a missing target does not
+// fail the listing of the directory holding it.
+func TestListSkipsDanglingSymlink(t *testing.T) {
+	f := newTestFsWithLinks(t,
+		map[string]string{"real.txt": "hello"},
+		map[string]string{"dangling.txt": "nowhere.txt"})
+
+	entries, err := f.List(context.Background(), "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"real.txt"}, names(entries))
+}
+
+// TestWalkWithSymlinkLoopTerminates checks that a link pointing at one of its
+// own parents does not send a recursive walk round for ever.
+func TestWalkWithSymlinkLoopTerminates(t *testing.T) {
+	f := newTestFsWithLinks(t,
+		map[string]string{"a/b/deep.txt": "data"},
+		map[string]string{"a/b/loop": "/a"})
+
+	var got []string
+	err := walk.ListR(context.Background(), f, "", true, -1, walk.ListAll, func(entries fs.DirEntries) error {
+		got = append(got, names(entries)...)
+		return nil
+	})
+	require.NoError(t, err)
+	sort.Strings(got)
+	assert.Equal(t, []string{"a/", "a/b/", "a/b/deep.txt"}, got)
+}
+
+// TestNewObjectOnSymlink checks that a link is not reachable as an object
+// either, so it is skipped however rclone arrives at it.
+func TestNewObjectOnSymlink(t *testing.T) {
+	f := newTestFsWithLinks(t,
+		map[string]string{"target.txt": "hello"},
+		map[string]string{"link.txt": "target.txt"})
+
+	_, err := f.NewObject(context.Background(), "link.txt")
+	assert.Equal(t, fs.ErrorObjectNotFound, err)
 }

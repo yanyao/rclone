@@ -95,6 +95,15 @@ true only when running as root.`,
 			Default:  currentID(os.Getuid()) == 0,
 			Advanced: true,
 		}, {
+			Name: "skip_links",
+			Help: `Don't warn about skipped symlinks and special files.
+
+Symlinks and special files such as sockets and devices are always skipped
+because they have no contents to copy. This flag silences the warning which
+says so, as you explicitly acknowledge that they should be skipped.`,
+			Default:  false,
+			Advanced: true,
+		}, {
 			Name:     config.ConfigEncoding,
 			Help:     config.ConfigEncodingHelp,
 			Advanced: true,
@@ -112,6 +121,7 @@ type Options struct {
 	MountPort      int                  `config:"mount_port"`
 	NFSPort        int                  `config:"nfs_port"`
 	PrivilegedPort bool                 `config:"privileged_port"`
+	SkipLinks      bool                 `config:"skip_links"`
 	Enc            encoder.MultiEncoder `config:"encoding"`
 }
 
@@ -376,14 +386,32 @@ func (f *Fs) Features() *fs.Features { return f.features }
 
 // Precision of the ModTimes in this Fs
 //
-// NFSv3 carries nanoseconds, but the resolution actually stored depends on the
-// server's filesystem, so claim only whole seconds to avoid spurious retransfers.
+// NFSv3 carries nanoseconds, but the resolution actually stored is a property
+// of the server's filesystem and the protocol offers no way to ask which, so
+// the coarsest a server may have is claimed to avoid spurious retransfers.
 func (f *Fs) Precision() time.Duration { return time.Second }
 
 // Hashes returns the supported hash types of the Fs
 //
 // NFS has no checksums, so rclone falls back to comparing size and modification time.
 func (f *Fs) Hashes() hash.Set { return hash.Set(hash.None) }
+
+// logSkipped says why an entry of NFSv3 type typ has no contents to copy.
+//
+// Symlinks are skipped rather than followed, matching what the local backend
+// does by default: reading one as a file would copy the path it points at as
+// the contents, and following it would need the loop and dangling target
+// handling that -L/--copy-links brings with it.
+func (f *Fs) logSkipped(remote string, typ uint32) {
+	if f.opt.SkipLinks {
+		return
+	}
+	if typ == nfsclient.NF3Lnk {
+		fs.Logf(remote, "Skipping symlink: this backend cannot follow links")
+	} else {
+		fs.Logf(remote, "Skipping non file/directory")
+	}
+}
 
 // fullPath maps a remote within this Fs to a path within the export
 func (f *Fs) fullPath(remote string) string {
@@ -392,6 +420,32 @@ func (f *Fs) fullPath(remote string) string {
 		return "."
 	}
 	return f.opt.Enc.FromStandardPath(full)
+}
+
+// lookupAttr returns the attributes the server holds for a path within the
+// export, without following a symlink it names.
+func (f *Fs) lookupAttr(fullPath string) (*nfsclient.Fattr, error) {
+	info, _, err := f.target.Lookup(fullPath)
+	if err != nil {
+		return nil, err
+	}
+	attr, ok := info.(*nfsclient.Fattr)
+	if !ok {
+		return nil, fmt.Errorf("server sent unexpected attributes of type %T", info)
+	}
+	return attr, nil
+}
+
+// entryAttr returns the attributes of an entry of dir, asking the server for
+// them when the listing did not carry them.
+//
+// READDIRPLUS attributes are optional, and an entry without them would
+// otherwise look like an empty regular file whatever it really is.
+func (f *Fs) entryAttr(dir string, entry *nfsclient.EntryPlus) (*nfsclient.Fattr, error) {
+	if entry.Attr.IsSet {
+		return &entry.Attr.Attr, nil
+	}
+	return f.lookupAttr(path.Join(f.fullPath(dir), entry.FileName))
 }
 
 // List the objects and directories in dir into entries
@@ -412,11 +466,19 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			continue
 		}
 		remote := path.Join(dir, f.opt.Enc.ToStandardName(entry.FileName))
-		if entry.IsDir() {
-			entries = append(entries, fs.NewDir(remote, entry.ModTime()))
+		attr, err := f.entryAttr(dir, entry)
+		if err != nil {
+			fs.Errorf(remote, "Skipping entry: failed to read its attributes: %v", err)
 			continue
 		}
-		entries = append(entries, f.newObject(remote, entry))
+		switch attr.Type {
+		case nfsclient.NF3Dir:
+			entries = append(entries, fs.NewDir(remote, attr.ModTime()))
+		case nfsclient.NF3Reg:
+			entries = append(entries, f.newObject(remote, attr))
+		default:
+			f.logSkipped(remote, attr.Type)
+		}
 	}
 	return entries, nil
 }
@@ -426,17 +488,23 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 // It returns fs.ErrorObjectNotFound if the path, or any directory on the way
 // to it, does not exist, and fs.ErrorIsDir if the path is a directory.
 func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
-	info, _, err := f.target.Lookup(f.fullPath(remote))
+	attr, err := f.lookupAttr(f.fullPath(remote))
 	if err != nil {
 		if isNotExist(err) {
 			return nil, fs.ErrorObjectNotFound
 		}
 		return nil, translateError(err, f.opt.PrivilegedPort)
 	}
-	if info.IsDir() {
+	switch attr.Type {
+	case nfsclient.NF3Dir:
 		return nil, fs.ErrorIsDir
+	case nfsclient.NF3Reg:
+		return f.newObject(remote, attr), nil
 	}
-	return f.newObject(remote, info), nil
+	// Anything else is skipped wherever rclone meets it, so it has to be
+	// invisible here too rather than reported as a file
+	f.logSkipped(remote, attr.Type)
+	return nil, fs.ErrorObjectNotFound
 }
 
 // newObject makes an Object from the attributes the server returned for it
