@@ -431,9 +431,38 @@ func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
 	return "", hash.ErrUnsupported
 }
 
-// Open is not implemented yet
+// Open opens the file for read, honouring the Seek and Range options
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
-	return nil, errors.New("nfs: reading file contents is not implemented yet")
+	var offset, limit int64 = 0, -1
+	for _, option := range options {
+		switch x := option.(type) {
+		case *fs.SeekOption:
+			offset = x.Offset
+		case *fs.RangeOption:
+			offset, limit = x.Decode(o.Size())
+		default:
+			if option.Mandatory() {
+				fs.Logf(o, "Unsupported mandatory option: %v", option)
+			}
+		}
+	}
+	if limit < 0 {
+		limit = o.size - offset
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	file, err := o.fs.target.Open(o.fs.fullPath(o.remote))
+	if err != nil {
+		if isNotExist(err) {
+			return nil, fs.ErrorObjectNotFound
+		}
+		return nil, err
+	}
+	// The file handle holds no state on the server and shares the connection
+	// owned by the Fs, so there is nothing to release. The library's own Close
+	// sends a COMMIT, which a read only export would refuse.
+	return io.NopCloser(io.NewSectionReader(file, offset, limit)), nil
 }
 
 // SetModTime is not supported: this backend is read only

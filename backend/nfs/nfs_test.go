@@ -10,9 +10,11 @@ package nfs_test
 
 import (
 	"context"
+	"io"
 	"net"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,10 +27,12 @@ import (
 	nfshelper "github.com/willscott/go-nfs/helpers"
 	"github.com/willscott/go-nfs/helpers/memfs"
 
+	"github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/backend/nfs"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/hash"
+	rclonesync "github.com/rclone/rclone/fs/sync"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -391,4 +395,139 @@ func TestListPathIsAFile(t *testing.T) {
 
 	_, err := f.List(context.Background(), "file.txt/sub")
 	assert.Equal(t, fs.ErrorDirNotFound, err)
+}
+
+// readObject opens remote with options and returns its contents.
+func readObject(t *testing.T, f fs.Fs, remote string, options ...fs.OpenOption) []byte {
+	t.Helper()
+	obj, err := f.NewObject(context.Background(), remote)
+	require.NoError(t, err)
+	in, err := obj.Open(context.Background(), options...)
+	require.NoError(t, err)
+	data, err := io.ReadAll(in)
+	require.NoError(t, err)
+	require.NoError(t, in.Close())
+	return data
+}
+
+func TestOpen(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"dir/file.txt": "hello world"})
+	assert.Equal(t, "hello world", string(readObject(t, f, "dir/file.txt")))
+}
+
+func TestOpenEmptyFile(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"empty.txt": ""})
+	assert.Empty(t, readObject(t, f, "empty.txt"))
+	assert.Empty(t, readObject(t, f, "empty.txt", &fs.SeekOption{Offset: 0}))
+}
+
+// testContent returns size bytes which differ at every offset, so a read
+// returning the wrong part of the file cannot go unnoticed.
+func testContent(size int) string {
+	out := make([]byte, size)
+	for i := range out {
+		out[i] = byte(i%251 + 1)
+	}
+	return string(out)
+}
+
+// TestOpenLargeFile reads a file bigger than the server's maximum read size,
+// so the read has to be split over several NFS READ calls.
+func TestOpenLargeFile(t *testing.T) {
+	content := testContent(3*1024*1024 + 1234)
+	f := newTestFs(t, "", map[string]string{"big.bin": content})
+	assert.Equal(t, content, string(readObject(t, f, "big.bin")))
+}
+
+func TestOpenRange(t *testing.T) {
+	content := testContent(200000)
+	f := newTestFs(t, "", map[string]string{"big.bin": content})
+
+	got := readObject(t, f, "big.bin", &fs.RangeOption{Start: 100, End: 149})
+	assert.Equal(t, content[100:150], string(got))
+}
+
+func TestOpenRangeToEnd(t *testing.T) {
+	content := testContent(200000)
+	f := newTestFs(t, "", map[string]string{"big.bin": content})
+
+	got := readObject(t, f, "big.bin", &fs.RangeOption{Start: 199000, End: -1})
+	assert.Equal(t, content[199000:], string(got))
+}
+
+func TestOpenSeek(t *testing.T) {
+	content := testContent(70000)
+	f := newTestFs(t, "", map[string]string{"big.bin": content})
+
+	got := readObject(t, f, "big.bin", &fs.SeekOption{Offset: 65536})
+	assert.Equal(t, content[65536:], string(got))
+}
+
+// TestOpenRangePastEndOfFile checks a range starting beyond the last byte,
+// which rclone can ask for when resuming a transfer.
+func TestOpenRangePastEndOfFile(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"file.txt": "hello"})
+	assert.Empty(t, readObject(t, f, "file.txt", &fs.RangeOption{Start: 5, End: -1}))
+}
+
+// TestOpenLeavesFsUsable checks that reads do not consume the connection they
+// share with the rest of the Fs.
+func TestOpenLeavesFsUsable(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"file.txt": "hello"})
+
+	for range 20 {
+		assert.Equal(t, "hello", string(readObject(t, f, "file.txt")))
+	}
+	entries, err := f.List(context.Background(), "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"file.txt"}, names(entries))
+}
+
+func TestObjectWriteOperationsAreRejected(t *testing.T) {
+	f := newTestFs(t, "", map[string]string{"file.txt": "hello"})
+	obj, err := f.NewObject(context.Background(), "file.txt")
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	t.Run("Update", func(t *testing.T) {
+		err := obj.Update(ctx, strings.NewReader("new"), obj)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "read only")
+	})
+	t.Run("Remove", func(t *testing.T) {
+		err := obj.Remove(ctx)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "read only")
+	})
+	t.Run("SetModTime", func(t *testing.T) {
+		err := obj.SetModTime(ctx, time.Now())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "read only")
+	})
+}
+
+// TestCopyToLocal exercises the backend the way "rclone copy" does, checking
+// that a whole directory arrives with its contents and sizes intact.
+func TestCopyToLocal(t *testing.T) {
+	content := testContent(2*1024*1024 + 7)
+	want := map[string]string{
+		"dir/small.txt": "hello world",
+		"dir/big.bin":   content,
+		"dir/empty.txt": "",
+	}
+	f := newTestFs(t, "", want)
+	ctx := context.Background()
+	dstPath := t.TempDir()
+	dst, err := local.NewFs(ctx, "local", dstPath, configmap.Simple{})
+	require.NoError(t, err)
+
+	require.NoError(t, rclonesync.CopyDir(ctx, dst, f, false))
+
+	for name, content := range want {
+		got, err := os.ReadFile(filepath.Join(dstPath, filepath.FromSlash(name)))
+		require.NoError(t, err, name)
+		assert.Equal(t, len(content), len(got), name)
+		// Compared without assert.Equal so a mismatch does not print megabytes
+		assert.True(t, content == string(got), name)
+	}
 }
